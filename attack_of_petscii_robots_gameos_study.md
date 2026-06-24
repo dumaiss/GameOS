@@ -1,8 +1,39 @@
-# Attack of the PETSCII Robots C64 Source Architecture and GameOS Porting Study
+# Attack of the PETSCII Robots: Zephyr-80 GameOS Porting and Requirements Study
 
-## Scope and source validation
+## Purpose, target, and source validation
 
-This document analyzes the supplied C64 assembly implementation as a reference for a GameOS port. It covers the executable source in `C64ROBOTS.ASM` and the included AI and world-simulation source in `BACKGROUND_TASKS.ASM`. The intentionally omitted map, tile, charset, sprite, and music binaries are treated as external resources rather than missing source.
+This document analyzes the supplied C64 assembly implementation as the behavioral reference for a rewrite-port to the Zephyr-80. The target implementation language is Modula-2, using the Zephyr-80 port as a practical requirements-discovery exercise for GameOS.
+
+This is not a proposal to transliterate 6502 assembly into Z80 assembly, and it does not assume that GameOS already has a finalized API. The port is expected to answer questions about timing, input, rendering, audio, resources, bank ownership, and the boundary between operating-system services and reusable game-library code.
+
+The document uses the following classifications:
+
+| Classification | Meaning |
+| --- | --- |
+| Observed requirement | Behavior demonstrated by the original game and therefore requiring preservation or an intentional redesign decision. |
+| Zephyr constraint | A known property of the current Zephyr-80 hardware or development environment. |
+| Candidate GameOS abstraction | A service contract worth implementing and testing during the port. It is not yet a frozen API. |
+| Candidate game-library abstraction | Reusable code that may belong above GameOS rather than inside the executive. |
+| Alternative | A materially different design that should remain available for comparison. |
+| Experiment | A focused implementation or measurement intended to choose between alternatives. |
+| Port decision | A conclusion reached from the working port, traces, measurements, and developer experience. |
+
+### Target facts used by this study
+
+| Area | Current working assumption |
+| --- | --- |
+| CPU | Z80 at 10 MHz on the current Zephyr-80 target. |
+| Main memory | 512 KiB banked SRAM, with ROM-shadow and all-RAM operating modes controlled through the banking latch at I/O port 00h. |
+| Banking safety | A common or protected region must remain visible across bank switches so interrupt code, the stack, bank trampolines, and shared runtime state are not lost. The exact final split is still evolving and is deliberately not frozen here. |
+| Video | V9958-based video hardware. Game code should not depend directly on C64 character RAM, color RAM, VIC sprite registers, or fixed screen addresses. |
+| Timing | The Z80 CTC and V9958 vertical-blank interrupt are both plausible event sources. Which source owns the simulation cadence is one of the decisions this port should help make. |
+| Input and storage | The I/O Controller path and IOCALL-style services are intended to isolate devices and storage from the game. Exact HID and resource APIs remain design outputs. |
+| Sound | Zephyr PSG hardware is available or planned, but chip count and register layout should remain below a GameOS or audio-driver boundary. |
+| Language | Turbo Modula-2 is the intended native development environment for the Zephyr-80 port. Exact low-level extensions and representation rules must be verified against the compiler. |
+
+### Supplied source validation
+
+This study covers the executable source in `C64ROBOTS.ASM` and the included AI and world-simulation source in `BACKGROUND_TASKS.ASM`. The intentionally omitted map, tile, charset, sprite, and music binaries are external resources, not missing source.
 
 | Validation item | Result |
 | --- | --- |
@@ -12,56 +43,43 @@ This document analyzes the supplied C64 assembly implementation as a reference f
 | Executable image size | A source-size pass places the assembled image at approximately $0801-$4ED8. This should be confirmed against the original assembler listing before relying on the exact final byte. |
 | Asset limits | Exact binary lengths and binary-internal formats cannot be validated without the omitted assets; their load addresses and runtime interfaces are visible in source. |
 
-Confidence level: high for control flow, state layout, routine interactions, and fixed addresses; medium for the exact final executable byte and external asset extents because no assembler listing or binaries were supplied.
+Confidence level: high for control flow, state layout, routine interactions, and fixed C64 addresses; medium for the exact final executable byte and external asset extents; medium for proposed Zephyr/GameOS interfaces because those are intentionally hypotheses to be tested rather than existing specifications.
+
 
 ## Architectural overview
 
+The original game can be divided into three layers for the port:
+
 ```text
-+----------------------+     +----------------------+     +----------------------+
-| Input adapters       |     | Timer and IRQ        |     | Asset loaders        |
-+----------------------+     +----------------------+     +----------------------+
-           |                          |                          |
-           +--------------------------+--------------------------+
++------------------------+     +------------------------+     +------------------------+
+| C64 reference behavior | --> | Portable game model    | --> | Zephyr service adapters|
++------------------------+     +------------------------+     +------------------------+
+| IRQ and KERNAL input   |     | Session and main loop  |     | Timing and HID         |
+| VIC and color RAM      |     | World and unit state   |     | V9958 presentation     |
+| SID and music driver   |     | AI and mechanisms      |     | PSG music and effects  |
+| KERNAL file loading    |     | Combat and inventory   |     | Resource and storage   |
++------------------------+     +------------------------+     +------------------------+
                                       |
                                       v
-                         +--------------------------+
-                         | Game control and menus   |
-                         +--------------------------+
-                                      |
-                                      v
-                         +--------------------------+
-                         | Main loop dispatcher     |
-                         +--------------------------+
-                                      |
-                   +------------------+------------------+
-                   |                                     |
-                   v                                     v
-       +--------------------------+          +--------------------------+
-       | Player action routines   |          | Background AI scheduler  |
-       +--------------------------+          +--------------------------+
-                   |                                     |
-                   +------------------+------------------+
-                                      |
-                                      v
-                         +--------------------------+
-                         | Shared world model       |
-                         +--------------------------+
-                                      |
-                   +------------------+------------------+
-                   |                                     |
-                   v                                     v
-       +--------------------------+          +--------------------------+
-       | Map and sprite renderer  |          | Audio and information UI |
-       +--------------------------+          +--------------------------+
+                         +----------------------------+
+                         | GameOS requirements record |
+                         +----------------------------+
+                         | Keep proven abstractions   |
+                         | Revise awkward interfaces  |
+                         | Measure timing and banking |
+                         +----------------------------+
 ```
 
-The game is organized around a shared world model rather than isolated object instances. Entities are stored in parallel arrays, the map is a flat 128 by 64 tile array, and both foreground actions and background AI modify the same global coordinates, map pointers, unit index, and result flags. Rendering is mostly a reconstruction step: the visible map window and HUD are redrawn from shared state when required.
+The portable center is the actual subject of the rewrite. It owns the rules of movement, AI, combat, inventory, mechanisms, level state, and the order in which units are updated. The Zephyr-facing side should initially be thin and explicit so that each interaction with timing, video, sound, storage, input, and bank switching is visible and can be evaluated.
 
-The main portability boundary is therefore not the 6502 instruction set. It is the separation between platform-independent game state and C64-specific presentation, timing, keyboard, disk, music, and sprite behavior.
+The game is organized around a shared world model rather than isolated object instances. Entities are stored in parallel arrays, the map is a flat 128 by 64 tile array, and foreground actions and background AI modify the same logical state. Rendering is largely reconstruction: the visible map window and HUD are derived from game state when required.
 
-## 1 Memory map
+The first port should preserve that state model closely enough to produce comparable traces. It should not immediately replace the unit arrays with an elaborate object framework. Once parity is established, the Modula-2 module boundaries and data representation can be improved where the original design causes real friction.
 
-### 1.1 Whole-machine view
+
+## 1 Reference and target memory maps
+
+### 1.1 C64 whole-machine reference view
 
 ```text
 +-------------------------+
@@ -211,6 +229,87 @@ The map file contains the durable unit metadata and map tiles. Timers and `UNIT_
 The entity model is a structure of arrays. `UNIT_A` through `UNIT_D` have no universal meaning; every AI type defines its own interpretation. This is compact but is the largest semantic hazard for a port. A typed union or per-type component schema would preserve the compact resource format while making the runtime safer.
 
 The health comment says 0 through 11, while gameplay code treats 12 as full health. The port should standardize full health as 12 unless original game data proves otherwise.
+
+### 1.9 Zephyr-80 physical constraints versus logical game memory
+
+The C64 addresses above are part of the reference implementation, not addresses to reproduce on the Zephyr-80. The port should first define logical residency classes and only then assign them to the current banking mode.
+
+Known Zephyr constraints are:
+
+- The machine has 512 KiB of banked SRAM.
+- The bank latch is written through I/O port 00h.
+- Boot uses ROM shadowing before entering an all-RAM configuration.
+- A common or protected area must remain visible while the selected bank changes.
+- Interrupt handlers, the active stack, bank-switch trampolines, and any state touched by asynchronous services must not disappear during a bank change.
+- The exact common-window address and size are still subject to design work, so the port should not hard-code them into game modules.
+
+A useful first-pass logical map is:
+
+```text
++-----------------------------+
+| Common resident memory      |
++-----------------------------+
+| GameOS interrupt core       |
+| Bank switch trampolines     |
+| Main stack and tick state   |
+| Active unit arrays          |
+| Small command mailboxes     |
++-----------------------------+
+              |
+              v
++-----------------------------+
+| Selectable CPU bank window  |
++-----------------------------+
+| Game code bank              |
+| World map bank              |
+| UI and map scene bank       |
+| Resource staging bank       |
+| Music or tracker data bank  |
++-----------------------------+
+              |
+              v
++-----------------------------+
+| V9958 VRAM                  |
++-----------------------------+
+| Tile patterns and colors    |
+| Name tables or bitmap data  |
+| Sprite patterns and attrs   |
+| Presentation buffers        |
++-----------------------------+
+```
+
+This is a residency model, not a final linker map. The port should discover which data must be simultaneously visible and which code can tolerate explicit bank transitions.
+
+### 1.10 Minimum active simulation footprint
+
+The original data layout gives a useful lower bound before Modula-2 representation overhead:
+
+```text
+Map tiles                  128 * 64             = 8192 bytes
+Persistent unit fields     8 arrays * 64        =  512 bytes
+Runtime unit fields        3 arrays * 64        =  192 bytes
+Explosion save buffer      16                   =   16 bytes
+Visible overlay buffer     11 * 7               =   77 bytes
+Tile attributes and paths  2 arrays * 256       =  512 bytes
+                                                   ----------
+Core simulation data                              9501 bytes
+```
+
+This excludes code, the HUD, input state, messages, resource indexes, music data, graphics, and temporary renderer buffers. The approximately 9.3 KiB core is small enough to keep resident in many plausible Zephyr memory layouts, but that should be measured rather than assumed after Modula-2 declarations are compiled.
+
+A critical Modula-2 experiment is representation size. If the compiler stores every small subrange or enumeration as a 16-bit value, a direct declaration can nearly double important arrays. The first implementation should generate a build-time size report for every record and array used by the game.
+
+### 1.11 Candidate bank-residency alternatives
+
+| Alternative | Resident data | Banked content | Advantage | Risk to test |
+| --- | --- | --- | --- | --- |
+| A: resident simulation | Map, units, timers, tile metadata | Code, UI, resources, music | Simplest game logic and interrupts | May consume too much common memory. |
+| B: resident units, banked map | Units, timers, active viewport | Full map and resource data | Smaller common footprint | Frequent map bank switches may dominate movement and AI. |
+| C: resident data, banked code | All active world data | AI families, UI scenes, loaders | Stable pointers and simple world access | Calls across banks require disciplined trampolines. |
+| D: scene-owned banks | Only GameOS and mailbox state | Each scene owns code and data bank set | Strong isolation and low resident footprint | Scene transitions and shared services become more complex. |
+
+The recommended starting experiment is Alternative C: keep the complete active world state visible, group AI code into a small number of banks, and measure cross-bank call cost. If the common region cannot hold the active state, compare Alternative B using instrumentation around every map access.
+
 
 ## 2 Subsystems and module interactions
 
@@ -441,7 +540,70 @@ The HUD is tightly bound to fixed screen and sprite locations. Information messa
 
 The full-map view is a separate renderer. It converts each map tile into one bit according to walkability, stores the 128 by 64 overview in $FC00-$FFFF, and blinks player or robot markers. In GameOS this can be a normal map-screen scene using the same model rather than a bank-switching special case.
 
+
+### 2.11 Requirements exposed by subsystem boundaries
+
+| Subsystem | Observed requirement | Candidate GameOS abstraction | Alternative to test | Port decision evidence |
+| --- | --- | --- | --- | --- |
+| Timing | A periodic cadence advances AI, delays, music, and visual effects even while input code is modal. | Monotonic tick counter plus deferred timer event. | One-bit latch matching the C64 exactly. | Trace divergence under slow rendering or resource loading. |
+| Input | Movement needs held-state repeat; actions need edge events; pause and map are global actions. | HID snapshot plus edge-event queue mapped to logical actions. | Event-only or sampled-state-only input. | Complexity of `USER_SELECT_OBJECT`, repeat behavior, and controller remapping. |
+| Video | Game state is authoritative; the visible 11 by 7 tile window and HUD are reconstructed. | Tile-window update commands plus sprite and HUD primitives. | Full host-owned screen model with diff submission. | V9958 bandwidth, CPU time, and API call count per frame. |
+| Audio | Music advances periodically while effects are triggered by game events. | Separate song driver and queued effect commands. | Direct PSG writes by game code. | Interrupt cost, polyphony conflicts, and ease of authoring. |
+| Resources | Levels, tile metadata, graphics, screens, sprites, and music are independently loaded. | Typed resource IDs and record-based reads. | Whole-level monolithic image. | Load latency, bank pressure, tooling simplicity, and reuse across machines. |
+| Banking | Active code and data may not all be visible simultaneously. | GameOS bank service with common trampolines and declared ownership. | Game-owned raw writes to port 00h. | Safety, call overhead, debugging, and compiler integration. |
+| Scheduling | Unit order is deterministic and gameplay-visible. | Game-owned deterministic scheduler using GameOS ticks. | Generic executive entity scheduler. | Whether any second game can reuse the policy without becoming constrained by it. |
+
+This table intentionally does not decide the APIs. It defines what the PETSCII Robots port must exercise before a GameOS service is considered stable.
+
+
 ## 3 Routine breakdown
+
+
+The routine catalogue below describes the C64 reference behavior. For the Modula-2 port, apply these translation rules:
+
+1. A routine that only manipulates game state becomes a procedure in a game-owned implementation module.
+2. A routine that touches VIC, SID, KERNAL, CIA, or fixed I/O addresses becomes an adapter call or a requirement for a candidate GameOS service.
+3. Global scratch variables become explicit parameters or private module variables. They should not be exposed across module interfaces.
+4. Self-modifying dispatch should initially become a `CASE` statement. Procedure variables or tables can be tested later if Turbo Modula-2 generates practical code for them.
+5. Every AI procedure should return normally to the scheduler. The source convention of jumping directly back to `AILP` should not be preserved.
+6. Unit ordering, timer decrement order, slot-allocation order, and map-write order must remain deterministic during the parity phase.
+
+A provisional scheduler shape is:
+
+```modula2
+PROCEDURE RunUnit(Unit: CARDINAL);
+BEGIN
+  IF UnitType[Unit] = NoUnit THEN
+    RETURN
+  END;
+
+  IF UnitTimerA[Unit] > 0 THEN
+    DEC(UnitTimerA[Unit]);
+    RETURN
+  END;
+
+  CASE UnitType[Unit] OF
+    NoUnit, Player:
+  | LeftRightDroid:         RunLeftRightDroid(Unit)
+  | UpDownDroid:            RunUpDownDroid(Unit)
+  | HoverAttack:            RunHoverAttack(Unit)
+  | WaterDroid:             RunWaterDroid(Unit)
+  | TimeBomb:               RunTimeBomb(Unit)
+  | TransporterPad:         RunTransporter(Unit)
+  | DeadRobot:              RunDeadRobot(Unit)
+  | EvilBot:                RunEvilBot(Unit)
+  | Door:                   RunDoor(Unit)
+  | SmallExplosion:         RunSmallExplosion(Unit)
+  | ProjectileUp:           RunProjectileUp(Unit)
+  | ProjectileDown:         RunProjectileDown(Unit)
+  | ProjectileLeft:         RunProjectileLeft(Unit)
+  | ProjectileRight:        RunProjectileRight(Unit)
+  ELSE
+  END
+END RunUnit;
+```
+
+The exact enumeration syntax and storage representation are provisional. The important design point is that dispatch is visible, testable, and no longer depends on writable code.
 
 The tables below treat callable entry points, AI dispatch targets, and meaningful state-machine entries as routines. Local branch labels that only implement control flow are not catalogued individually unless they represent a persistent state.
 
@@ -831,18 +993,47 @@ The IRQ performs the following ordered work:
 9. Cycles sprite 0 color through an eight-entry table every seven ticks.
 10. Chains to the normal KERNAL IRQ handler.
 
-### 4.2 Timing semantics that matter to a port
+### 4.2 Timing semantics that matter to the Zephyr port
 
-| Behavior | C64 implementation | GameOS implication |
+| Behavior | C64 implementation | Requirement or question for GameOS |
 | --- | --- | --- |
-| Simulation tick handoff | `BGTIMER1` is overwritten with one every IRQ. | A slow foreground loses intermediate simulation ticks. Use a latch for exact behavior or a counter for fixed-step behavior. |
-| Delay timers | `BGTIMER2` and `KEYTIMER` decrement in the IRQ. | These are real elapsed video ticks even while foreground code is modal. |
-| Unit timers | Timer A decrements only during a consumed background-task pass. | Unit AI time is simulation time, not necessarily wall time. |
-| Clock rate | The clock assumes 60 IRQ cycles per second; a comment notes 50 for PAL. | Use the GameOS timer frequency or accumulate real microseconds. |
-| Animation data | Tile definitions are mutated in-place from the IRQ. | Either protect shared render resources or move animation updates to the main simulation event. |
-| Shared variables | IRQ and foreground access several bytes without locks. | Byte stores are atomic on 6502; a wider GameOS representation may need event ownership or synchronization. |
+| Simulation tick handoff | `BGTIMER1` is overwritten with one every IRQ. | Decide whether missed foreground ticks are intentionally collapsed or accumulated. |
+| Delay timers | `BGTIMER2` and `KEYTIMER` decrement in the IRQ. | Provide elapsed ticks that continue during modal selection, pause menus, and long foreground operations. |
+| Unit timers | Timer A decrements only during a consumed background-task pass. | Keep a distinction between wall-clock ticks and simulation steps. |
+| Clock rate | The clock assumes 60 IRQ cycles per second; a comment notes 50 for PAL. | Define a platform-independent tick frequency or conversion function. |
+| Animation data | Tile definitions are mutated in-place from the IRQ. | Decide whether animation is an interrupt service, a deferred event, or renderer-owned state. |
+| Shared variables | IRQ and foreground code share bytes without locks. | Establish ownership rules for state touched by interrupts, GameOS, and banked game code. |
 
-The source comment saying the IRQ runs every 60 seconds is a typo; the code is clearly written for a 60 Hz NTSC jiffy cadence, with a PAL alternative mentioned in the cycle comparison.
+The source comment saying the IRQ runs every 60 seconds is a typo; the code is written for a 60 Hz NTSC jiffy cadence, with a PAL alternative mentioned in the cycle comparison.
+
+### 4.3 Candidate Zephyr interrupt split
+
+The safest first implementation keeps the CTC or VBlank interrupt extremely small and defers all game logic:
+
+```text
++--------------------+     +--------------------+     +--------------------+
+| CTC or VBlank IRQ  | --> | GameOS tick state  | --> | Modula-2 main loop |
++--------------------+     +--------------------+     +--------------------+
+| Save minimal state |     | Increment counter  |     | Consume one step   |
+| Ack device         |     | Set event bit      |     | Run unit scheduler |
+| Optional audio ISR |     | Timestamp VBlank   |     | Submit rendering   |
++--------------------+     +--------------------+     +--------------------+
+```
+
+Direct Modula-2 callbacks from interrupt context should remain an alternative rather than the default. They would make bank visibility, compiler register conventions, reentrancy, and stack ownership part of every service contract.
+
+### 4.4 Timing experiments
+
+| Experiment | Implementation | What it decides |
+| --- | --- | --- |
+| Tick latch parity | Interrupt sets a Boolean pending flag; main loop clears it after one simulation pass. | Whether exact C64 tick collapsing is needed for gameplay feel. |
+| Tick counter | Interrupt increments an 8- or 16-bit counter; main loop drains a bounded number of steps. | Whether deterministic fixed-step recovery is preferable. |
+| CTC versus VBlank | Run the same trace using CTC cadence and V9958 VBlank cadence. | Which source gives simpler audio, rendering, and pause behavior. |
+| Deferred animation | Move `ANIMATE_WATER` behavior into the simulation event. | Whether interrupt-side graphics mutation is unnecessary. |
+| Slow-frame injection | Artificially delay rendering and resource reads. | Whether the chosen tick model remains stable under worst-case bank and I/O cost. |
+
+A provisional rule is: the interrupt owns clocks and hardware acknowledgement; the game owns simulation; the renderer owns presentation state. The port should be allowed to overturn this rule if measurements show a better boundary.
+
 
 ## 5 Main loop breakdown
 
@@ -916,48 +1107,420 @@ When `MOVE_RESULT` is one, the player tile toggles, the viewport origin is recal
 
 When player type is no longer one, `GAME_OVER` stops the elapsed clock. On death it selects the dead-player sprite and allows a delay while background effects continue. It then animates a game-over message, waits for input, builds the final statistics screen, starts win or lose music, and returns to the intro menu.
 
-## 6 Suggested GameOS decomposition
+### 5.6 Candidate Zephyr-80 main loop
 
-| GameOS module | Source responsibilities to absorb |
-| --- | --- |
-| game_session | Startup state, level selection, difficulty application, main-loop state, win and loss transitions. |
-| world_map | 128 by 64 map storage, tile attributes, destruction paths, coordinate conversion, and map mutation. |
-| entity_pool | 64-slot storage, slot classes, allocation of transient slots, typed interpretation of A through D fields. |
-| simulation_scheduler | IRQ tick consumption, deterministic unit scan, per-unit timers, and AI dispatch. |
-| movement_collision | Walk and hover tests, world bounds, physical-unit collision, hidden-object rectangle queries. |
-| combat | Weapon selection, projectile creation, projectile AI, damage, small and large explosions, chained canisters. |
-| inventory_actions | Search, item acquisition, bomb, EMP, medkit, magnet, and movable-object logic. |
-| world_mechanisms | Doors, elevators, transporters, trash compactors, rafts, and mechanism state machines. |
-| viewport_renderer | 11 by 7 tile extraction, overlay ordering, cursor, player presentation, and redraw invalidation. |
-| ui_scene | Intro menu, HUD, information panel, custom controls, end screen, and statistics. |
-| map_scene | Full-map overview and player or robot markers. |
-| input_actions | Keyboard and controller adapters exposing action levels and edges. |
-| audio_service | Music selection, periodic playback or streaming, and effect dispatch. |
-| resource_service | Level, tile, font, sprite, screen-template, and audio resource loading. |
+The first Modula-2 implementation should keep the game loop game-owned. GameOS supplies events and services; it should not initially own the unit scheduler.
 
-### 6.1 Recommended preservation order
+```text
++-------------------------+
+| Receive GameOS events   |
++-------------------------+
+            |
+            v
++-------------------------+
+| Update logical actions  |
++-------------------------+
+            |
+            v
++-------------------------+
+| Consume simulation tick |
++-------------------------+
+       | yes       | no
+       v           |
++-------------------------+
+| Scan units 0 through 63 |
++-------------------------+
+            |
+            v
++-------------------------+
+| Resolve player actions  |
++-------------------------+
+            |
+            v
++-------------------------+
+| Build dirty presentation|
++-------------------------+
+            |
+            v
++-------------------------+
+| Submit video and sound  |
++-------------------------+
+            |
+            +---------------------> loop
+```
 
-1. Preserve the map dimensions, tile IDs, tile-attribute meanings, unit type IDs, and slot order exactly.
-2. Port the entity arrays and scheduler before changing them into richer objects. This provides a behavioral baseline.
-3. Replace C64 input, rendering, audio, and loading with GameOS service adapters while leaving simulation data unchanged.
-4. Add deterministic trace logging for every background tick: slot, old type, new type, old position, new position, timer changes, and map writes.
-5. Compare traces against a C64 run for movement, shooting, explosions, doors, transporters, elevators, search, and game-over sequences.
-6. Only after parity, convert overloaded fields into typed per-AI state structures and replace the four-slot transient pool if desired.
+A provisional Modula-2 shape is:
 
-### 6.2 High-risk porting details
+```modula2
+PROCEDURE RunGame;
+VAR
+  Event: GameEvent;
+BEGIN
+  StartSession;
+  LOOP
+    WHILE Events.Next(Event) DO
+      Input.Apply(Event)
+    END;
+
+    WHILE Timing.StepReady() DO
+      Simulation.Step;
+      Session.ResolvePendingAction
+    END;
+
+    Presentation.BuildChanges;
+    Video.Submit;
+    Sound.Submit;
+    GameOS.Idle
+  END
+END RunGame;
+```
+
+This is deliberately a hypothesis. The port must test whether input should be resolved before or after background units, whether more than one simulation step may be drained per iteration, and whether `Video.Submit` should block until VBlank or simply queue work.
+
+### 5.7 Main-loop decisions the port must produce
+
+- Whether GameOS exposes events, sampled state, or both.
+- Whether the game drains all pending ticks, one tick, or a bounded number of ticks.
+- Whether rendering is immediate, command-buffered, or diff-based.
+- Whether audio commands are committed once per simulation step or independently.
+- Whether modal flows such as search and object selection remain nested loops or become explicit session states.
+- Whether pause stops simulation time only, wall-clock time only, music only, or some combination.
+
+
+## 6 GameOS requirements-discovery plan
+
+### 6.1 Design method
+
+For every platform interaction, the port should follow this sequence:
+
+```text
++------------------------+
+| Observe C64 behavior   |
++------------------------+
+            |
+            v
++------------------------+
+| State portable need    |
++------------------------+
+            |
+            v
++------------------------+
+| Implement smallest API |
++------------------------+
+            |
+            v
++------------------------+
+| Port real game path    |
++------------------------+
+            |
+            v
++------------------------+
+| Measure and record pain|
++------------------------+
+            |
+            v
++------------------------+
+| Keep revise or remove  |
++------------------------+
+```
+
+An interface should not become a GameOS service merely because PETSCII Robots uses it. First determine whether it is hardware ownership, a generally reusable game primitive, or behavior unique to this game.
+
+### 6.2 Proposed ownership boundary
+
+| Layer | Responsibilities | Examples from this port |
+| --- | --- | --- |
+| GameOS executive | Hardware ownership, interrupt entry, banking mechanism, storage transport, HID device collection, video command transport, audio driver transport. | Tick counter, V9958 access serialization, SD reads, controller packets, PSG register ownership. |
+| Reusable game library | Policies useful to several games but not required to operate hardware. | Action mapping, fixed-step helper, tile-map queries, dirty rectangles, entity pools, tracker event translation. |
+| PETSCII Robots game | Rules, content schema, unit ordering, AI, inventory, mechanisms, level flow, scoring, statistics. | Types 0 through 23, four transient slots, search behavior, doors, transporters, explosion propagation. |
+
+The deterministic 64-unit scheduler should remain game-owned during the first port. It may later become a reusable library after a second game demonstrates the same need. It should not be placed in the GameOS executive now.
+
+### 6.3 Candidate Modula-2 module graph
+
+```text
++----------------------+     +----------------------+     +----------------------+
+| RobotsMain           | --> | Session              | --> | Simulation           |
++----------------------+     +----------------------+     +----------------------+
+          |                         |                           |
+          |                         v                           v
+          |              +----------------------+     +----------------------+
+          |              | InputActions         |     | Units and AI         |
+          |              +----------------------+     +----------------------+
+          |                                                     |
+          v                                                     v
++----------------------+     +----------------------+     +----------------------+
+| Presentation         | <-- | WorldMap             | --> | Combat and Inventory |
++----------------------+     +----------------------+     +----------------------+
+          |                         |                           |
+          v                         v                           v
++----------------------+     +----------------------+     +----------------------+
+| GameOSVideo          |     | GameOSResources      |     | GameOSSound          |
++----------------------+     +----------------------+     +----------------------+
+          |                         |                           |
+          +-------------------------+---------------------------+
+                                    |
+                                    v
+                         +------------------------+
+                         | GameOSTiming and Banks |
+                         +------------------------+
+```
+
+Recommended Modula-2 module names and responsibilities:
+
+| Module | Kind | Responsibility |
+| --- | --- | --- |
+| `RobotsMain` | Game | Startup, top-level loop, fatal errors, and transition to intro or game session. |
+| `Session` | Game | Intro, level selection, difficulty, pause, win, loss, and statistics state machine. |
+| `WorldMap` | Game | 128 by 64 tile data, attributes, destruction paths, map coordinate access, and mutation log. |
+| `Units` | Game | Storage for 64 units, slot classes, allocation, health, timers, and typed access helpers. |
+| `Simulation` | Game | Deterministic tick, slot scan, action ordering, and trace generation. |
+| `RobotAI` | Game | Droid, hover, EvilBot, rollerbot, and magnetized-robot behaviors. |
+| `Mechanisms` | Game | Door, elevator, transporter, trash compactor, raft, and dematerialization states. |
+| `Movement` | Game or library candidate | Walk and hover tests, bounds, occupancy, and move result. |
+| `Combat` | Game | Projectile creation, transient slots, damage, explosions, chained canisters, and death. |
+| `Inventory` | Game | Search, object movement, keys, weapons, bombs, EMP, medkit, and magnet. |
+| `InputActions` | Library candidate | Maps device events and sampled state to logical actions and repeat policy. |
+| `Presentation` | Game or library candidate | Viewport reconstruction, dirty-state calculation, cursor, player layers, HUD, and full map. |
+| `GameOSTiming` | Candidate GameOS interface | Tick source, elapsed time, VBlank indication, and idle or wait service. |
+| `GameOSVideo` | Candidate GameOS interface | V9958-independent presentation commands and frame submission. |
+| `GameOSInput` | Candidate GameOS interface | Device-neutral events and state snapshots. |
+| `GameOSSound` | Candidate GameOS interface | Music control and sound-effect command submission. |
+| `GameOSResources` | Candidate GameOS interface | Typed resource lookup and record reads. |
+| `GameOSBanks` | Candidate GameOS interface | Safe bank selection, temporary mapping, and common-call trampolines. |
+
+### 6.4 Provisional Modula-2 service hypotheses
+
+These interfaces are deliberately small. They are test fixtures for the port, not final specifications.
+
+#### Timing
+
+```modula2
+DEFINITION MODULE GameOSTiming;
+
+TYPE Tick = CARDINAL;
+
+PROCEDURE Now(): Tick;
+PROCEDURE StepReady(): BOOLEAN;
+PROCEDURE VBlankPending(): BOOLEAN;
+PROCEDURE Idle;
+
+END GameOSTiming.
+```
+
+Questions to answer:
+
+- Does `StepReady` consume a Boolean latch or compare counters?
+- Is `Tick` 16 bits sufficient, or should wrap-safe elapsed helpers be mandatory?
+- Does `Idle` halt the Z80, poll mailboxes, or return immediately?
+- Is VBlank a timing event, a video-service implementation detail, or both?
+
+#### Input
+
+```modula2
+DEFINITION MODULE GameOSInput;
+
+TYPE
+  Action = (MoveUp, MoveDown, MoveLeft, MoveRight,
+            FireUp, FireDown, FireLeft, FireRight,
+            Search, MoveObject, UseItem,
+            NextWeapon, NextItem, Pause, ShowMap);
+
+PROCEDURE Poll;
+PROCEDURE Held(A: Action): BOOLEAN;
+PROCEDURE Pressed(A: Action): BOOLEAN;
+PROCEDURE Released(A: Action): BOOLEAN;
+
+END GameOSInput.
+```
+
+Questions to answer:
+
+- Should action mapping live in GameOS or `InputActions`?
+- Does the executive retain edge events until consumed?
+- How are text entry and raw keys exposed for menus and custom binding?
+- Can the same interface represent keyboard, SNES-style controllers, and future HID devices?
+
+#### Video
+
+```modula2
+DEFINITION MODULE GameOSVideo;
+
+TYPE
+  TileId = CARDINAL;
+  SpriteId = CARDINAL;
+
+PROCEDURE BeginFrame;
+PROCEDURE PutTile(X, Y: CARDINAL; Tile: TileId);
+PROCEDURE SetSprite(Sprite: SpriteId; X, Y, Pattern: CARDINAL);
+PROCEDURE HideSprite(Sprite: SpriteId);
+PROCEDURE PutText(X, Y: CARDINAL; TextAddress: CARDINAL);
+PROCEDURE Present;
+
+END GameOSVideo.
+```
+
+Questions to answer:
+
+- Is `PutTile` too low-level, or should the API submit whole runs or dirty rectangles?
+- Does `Present` wait for VBlank, queue a command stream, or swap a host-owned screen model?
+- Should sprite composition remain game-owned or be represented as one logical multi-pattern actor?
+- Is text a separate service, or simply tiles using a font resource?
+- Which operations map efficiently to the V9958 proxy and command-stream work already done for Zephyr console rendering?
+
+#### Resources
+
+```modula2
+DEFINITION MODULE GameOSResources;
+
+TYPE
+  ResourceKind = (LevelData, TileData, SpriteData,
+                  FontData, MusicData, ScreenData);
+  ResourceId = CARDINAL;
+  Handle = CARDINAL;
+
+PROCEDURE Open(Kind: ResourceKind; Id: ResourceId): Handle;
+PROCEDURE ReadRecord(H: Handle; RecordNumber: CARDINAL;
+                     Destination: CARDINAL): BOOLEAN;
+PROCEDURE Close(H: Handle);
+
+END GameOSResources.
+```
+
+This directly exercises the current GameOS resource idea: 512-byte storage blocks, records in multiples of 128 bytes, and resources grouped sequentially by type. The port should determine whether callers need byte lengths, random byte ranges, decompression flags, bank destinations, or asynchronous reads.
+
+#### Sound
+
+```modula2
+DEFINITION MODULE GameOSSound;
+
+TYPE EffectId = CARDINAL;
+     SongId = CARDINAL;
+
+PROCEDURE StartSong(Song: SongId);
+PROCEDURE StopSong;
+PROCEDURE SetMusicEnabled(Enabled: BOOLEAN);
+PROCEDURE PlayEffect(Effect: EffectId);
+PROCEDURE Submit;
+
+END GameOSSound.
+```
+
+Questions to answer:
+
+- Does the song driver run from CTC, VBlank, or an independent audio cadence?
+- Does `PlayEffect` allocate a voice, enqueue an abstract effect, or submit precompiled PSG writes?
+- How should music and effects arbitrate channels on the Zephyr PSG hardware?
+- Does the eventual Panna-Tracker format feed this interface directly or compile to a smaller playback stream?
+
+#### Banks
+
+```modula2
+DEFINITION MODULE GameOSBanks;
+
+TYPE BankId = CARDINAL;
+
+PROCEDURE Current(): BankId;
+PROCEDURE Select(Bank: BankId);
+PROCEDURE Restore(Bank: BankId);
+
+END GameOSBanks.
+```
+
+A final interface probably needs stronger ownership than raw `Select`. The port should test scoped mapping helpers, banked resource reads, and bank-call trampolines. Game code should not casually write port 00h once interrupt-driven services are active.
+
+### 6.5 Video design experiments on the V9958
+
+| Experiment | Game-facing operation | Measurement |
+| --- | --- | --- |
+| Immediate tile writes | `PutTile` for each changed logical tile | Calls, bytes transferred, and CPU time per simulation step. |
+| Tile-run submission | Submit contiguous rows of changed cells | Reduction in command overhead and proxy packets. |
+| Full 11 by 7 rebuild | Rebuild the complete viewport after movement | Simplicity versus worst-case V9958 bandwidth. |
+| Dirty logical tiles | Mark changed map cells and affected unit overlays | Complexity and average transfer reduction. |
+| Host-owned screen model | Game updates a RAM model; video service diffs current and previous frames | RAM cost, predictability, and separation from V9958 details. |
+| Logical player actor | One call represents the original three-sprite player | Whether multi-sprite composition belongs in GameOS or the game. |
+
+The original game already demonstrates that full-frame rendering is unnecessary. The question is which batching level produces the best Modula-2 developer experience without hiding expensive operations.
+
+### 6.6 Resource-format decisions
+
+The omitted binaries are useful rather than problematic: they force the new port to define explicit resource contracts.
+
+| Resource | Preserve initially | Decision to produce |
+| --- | --- | --- |
+| Level | 64 unit records plus 8192 map bytes | Whether to keep the C64-compatible layout or add a versioned header and record directory. |
+| Tile metadata | 256 attributes and 256 destruction-path entries | Whether metadata is loaded with the level or shared across levels. |
+| Tile graphics | Logical tile expands to 3 by 3 C64 characters | Native V9958 tile representation and whether conversion occurs at build time. |
+| Sprites | Layered player and unit patterns | Native sprite atlas, logical actor metadata, and animation indexing. |
+| Screens and messages | Compressed C64 screen data and inline strings | Text or tile template format suitable for the GameOS resource records. |
+| Music | C64 driver image with fixed entry points | Tracker source, compiled song stream, and runtime channel-allocation contract. |
+
+The build should generate indexes, sizes, checksums, and human-readable maps from source resources. This follows the broader Zephyr practice of deriving memory maps and documentation from build artifacts rather than maintaining them manually.
+
+### 6.7 Instrumentation required from the first playable build
+
+Every simulation step should optionally emit a compact trace containing:
+
+```text
+Tick
+Input action edges and held state
+Current bank before and after each bank transition
+Unit index and type before dispatch
+Unit position timer and health before dispatch
+Unit position timer health and type after dispatch
+Map writes with old and new tile IDs
+Transient-slot allocation attempts and failures
+Video command count and bytes submitted
+Audio commands submitted
+Resource records read
+```
+
+A binary trace is preferable on the target; a host tool can convert it to text. The same event format can be emitted by a lightweight instrumented C64 reference build or emulator watch script for behavioral comparisons.
+
+### 6.8 Port phases and decisions expected from each phase
+
+| Phase | Work | Decisions produced |
+| --- | --- | --- |
+| 0: data extraction | Convert labels, map schema, tile metadata, and unit types into generated descriptions. | Resource IDs, level header, trace vocabulary. |
+| 1: host simulation | Reimplement map, units, movement, and scheduler without graphics. | Data representation, module boundaries, deterministic trace baseline. |
+| 2: Zephyr timing and input | Run simulation on Zephyr with CTC or VBlank ticks and logical actions. | Tick model, HID state/event split, pause semantics. |
+| 3: minimal V9958 viewport | Draw one level, player, units, and HUD. | Video batching level, dirty model, sprite abstraction. |
+| 4: combat and mechanisms | Add projectiles, explosions, doors, elevators, search, and inventory. | Transient allocation policy, callback needs, state-machine ergonomics. |
+| 5: resources and banking | Load levels and graphics through GameOS records and bank services. | Resource API, bank ownership, linker and overlay strategy. |
+| 6: sound | Add effects and music through the Zephyr audio path. | Audio cadence, voice arbitration, tracker playback contract. |
+| 7: second-level stress test | Run several levels and long sessions with tracing. | API stability, memory leaks, wrap handling, worst-case timing. |
+| 8: refactor | Promote proven helpers to a game library and freeze only the successful GameOS services. | First credible GameOS game API. |
+
+### 6.9 Recommended first milestone
+
+The first Zephyr milestone should be intentionally unattractive but complete enough to expose architecture problems:
+
+- One real level loaded through a provisional resource service.
+- Original 128 by 64 map and 64-unit arrays preserved.
+- Player movement, collision, and deterministic background unit scan working.
+- Text or crude tile rendering of the 11 by 7 viewport.
+- Keyboard input mapped to logical actions.
+- Tick source implemented both as a latch and a counter behind the same private timing adapter.
+- Trace output for input, ticks, unit dispatch, map writes, and bank changes.
+- No music, elaborate sprites, full-map screen, or polished menus yet.
+
+This milestone is sufficient to decide whether the initial timing, input, banking, resource, and video boundaries are workable before the port becomes expensive to restructure.
+
+### 6.10 High-risk details to preserve during discovery
 
 | Risk | Why it matters |
 | --- | --- |
-| One-bit tick latch | Changing it to a perfect fixed-step counter can make AI faster during modal or expensive foreground work. |
+| One-bit tick latch | Replacing it with perfect catch-up may alter the original pacing. Both models should be testable. |
 | Deterministic slot order | Earlier units can claim transient slots, change occupancy, or alter map tiles before later units execute. |
-| Global scratch state | `UNIT`, `MAP_X`, `MAP_Y`, `UNIT_FIND`, `TEMP_A`, and pointer pairs are implicit parameters across many calls. |
-| Overloaded unit fields | The meaning of A through D changes by type and sometimes changes again when type changes. |
+| Global scratch state | A direct port can accidentally preserve hidden coupling under different module names. |
+| Overloaded unit fields | The meaning of A through D changes by type and sometimes after a type transition. |
 | Four transient slots | Projectile and effect scarcity is observable gameplay behavior. |
-| Self-modifying dispatch | A direct translation to normal calls must preserve tail-dispatch behavior and current-unit state. |
-| Map and actor duality | Some objects exist as map tiles, some as units, and some as both; movement and destruction must update both sides. |
-| Presentation mutations in IRQ | Animated tile definitions are shared resources modified asynchronously. |
-| C64 screen assumptions | The viewport, HUD, cursor, and sprites depend on fixed addresses and exact 40-column geometry. |
-| Asset-derived initialization | Without the level and tile-building tools, initial `UNIT_TILE` and certain per-type field conventions should be verified empirically. |
+| Map and actor duality | Some objects exist as map tiles, some as units, and some as both. |
+| Bank-visible pointers | Modula-2 references become invalid if their backing bank disappears. Long-lived pointers into banked data should be prohibited or wrapped. |
+| Interrupt visibility | Any data touched by the interrupt or GameOS service must reside in common memory or be copied into a mailbox. |
+| Compiler representation | Enumerations, subranges, sets, procedure variables, and records may have unexpected Z80 cost. Generate size and code reports. |
+| Over-generalizing GameOS | A service designed around one game can constrain future games. Promote only proven hardware-ownership boundaries. |
+
 
 ## 7 Source-level observations to verify during the port
 
@@ -971,7 +1534,23 @@ When player type is no longer one, `GAME_OVER` stops the elapsed clock. On death
 | Several comments describe old or approximate behavior. | Prefer executed code and original-game traces over comments when they disagree. |
 | The source loads external resources with fixed C64 addresses. | Capture binary formats and metadata in GameOS resource definitions before redesigning them. |
 
-## Appendix A External platform dependencies
+
+## Appendix A Zephyr-80 port assumptions and open decisions
+
+| Topic | Known now | Deliberately open |
+| --- | --- | --- |
+| CPU and RAM | Z80 at 10 MHz; 512 KiB banked SRAM. | Final GameOS allocation of common, code, world, resource, and audio banks. |
+| Banking | Port 00h controls memory mode and bank selection; a common region is required. | Exact final common-window address, size, and whether full-64K game banks become available. |
+| Video | V9958 hardware and existing proxy or command-stream work can accelerate presentation. | Native GameOS primitive level, sprite ownership, and frame-commit semantics. |
+| Timing | CTC and VBlank are available candidates. | Simulation source, audio source, catch-up policy, and callback model. |
+| Input | SIO and I/O Controller infrastructure exist. | HID packet format, event retention, action mapping ownership, and text-input path. |
+| Storage | IOCALL-style storage and record-oriented GameOS concepts exist. | Final resource directory, handle semantics, decompression, and bank destinations. |
+| Audio | PSG-based Zephyr sound direction is established. | Exact driver, tracker stream, channel arbitration, and effect format. |
+| Language | Turbo Modula-2 is the target development environment. | Final low-level module conventions, overlays, procedure-table practicality, and byte packing. |
+
+The open column is not a list of missing prerequisites. It is the design agenda for the port.
+
+## Appendix B C64 external platform dependencies
 
 | Address | Role in source |
 | --- | --- |
@@ -993,7 +1572,26 @@ When player type is no longer one, `GAME_OVER` stops the elapsed clock. On death
 | $A003 | Loaded music play entry called from IRQ. |
 | $A006 | Loaded sound-effect entry. |
 
-## Appendix B Main source files
+## Appendix C Main source files
 
 - `C64ROBOTS.ASM`: machine setup, loaders, IRQ, input, player actions, rendering, UI, audio adapters, menu, full-map view, and static data.
 - `BACKGROUND_TASKS.ASM`: background scheduler, AI dispatch and state machines, map access, movement, collision, combat resolution, doors, elevators, transporters, and hidden-object queries.
+
+
+## Appendix D GameOS decision record template
+
+Each decision produced by the port should be recorded in this form:
+
+| Field | Content |
+| --- | --- |
+| Decision | Concise name, such as `Simulation ticks use a counter`. |
+| Status | Proposed, testing, accepted, revised, or rejected. |
+| Observed requirement | Exact behavior or workflow that created the need. |
+| Alternatives tested | Implementations compared on the Zephyr-80. |
+| Measurements | CPU time, bank switches, bytes transferred, memory use, API calls, or trace differences. |
+| Modula-2 impact | Interface complexity, compiler limitations, generated code size, and debugging experience. |
+| Result | Selected design and the reason it won. |
+| Consequences | New constraints imposed on GameOS, libraries, tools, or resources. |
+| Revisit trigger | Evidence from a second game or hardware revision that would justify reopening the decision. |
+
+This turns the port into an executable GameOS specification: services are documented because they survived real use, not because they looked plausible in isolation.
